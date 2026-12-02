@@ -1,0 +1,46 @@
+name: Publish
+
+# Every push on main publishes a new version, computed in build.gradle.kts from the last tag and the distance to it
+# (e.g. tag 1.2 + 7 commits -> 1.2.7-g<hash>).
+on:
+  push:
+    branches:
+      - main
+
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          # git-version needs the full history and the tags to compute the version.
+          fetch-depth: 0
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Compute version
+        run: echo "Publishing krouch $(./gradlew printGitVersion -q --no-daemon)" >> "$GITHUB_STEP_SUMMARY"
+
+      # Tests need a CouchDB container; they are skipped here, as the former Cloud Build did (-xtest).
+      - name: Publish to Artifact Registry
+        env:
+          GCP_SA_KEY: ${{ secrets.GCP_SA_KEY }}
+        run: |
+          GAR_SA_KEY_BASE64="$(printf '%s' "$GCP_SA_KEY" | base64 | tr -d '\n')"
+          echo "::add-mask::$GAR_SA_KEY_BASE64"
+          export GAR_SA_KEY_BASE64
+          ./gradlew publishAllPublicationsToArtifactRegistryRepository -x test --no-daemon
