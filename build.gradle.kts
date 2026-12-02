@@ -19,10 +19,6 @@ import org.jetbrains.kotlin.gradle.dsl.JvmTarget
  *
  */
 
-val repoUsername: String by project
-val repoPassword: String by project
-val mavenReleasesRepository: String by project
-
 val kotlinVersion = "2.2.21"
 val kotlinCoroutinesVersion = "1.8.1"
 val asyncHttpVersion = "0.2.27-g528cb8c312"
@@ -38,8 +34,6 @@ val logbackVersion = "1.5.18"
 plugins {
     kotlin("jvm") version "2.2.21"
     `maven-publish`
-    id("com.taktik.gradle.maven-repository") version "1.0.7"
-    id("com.taktik.gradle.git-version") version "2.0.8-gb47b2d0e35"
     id("com.github.jk1.dependency-license-report") version "2.0"
 }
 
@@ -47,13 +41,49 @@ licenseReport {
     renderers = arrayOf<ReportRenderer>(CsvReportRenderer())
 }
 
-val gitVersion: String? by project
+/**
+ * Version computed from git: last tag `X.Y` + number of commits since it as patch, then the commit hash,
+ * e.g. tag 1.2 + 7 commits -> `1.2.7-g0123456789`. Off main, the branch name is added (`1.2.7-feature.foo.g0123456789`),
+ * and `-dirty` marks uncommitted changes. `-PgitVersion=...` overrides it.
+ */
+fun computeGitVersion(): String {
+    fun git(vararg args: String) = providers.exec {
+        commandLine("git", *args)
+        isIgnoreExitValue = true
+    }.standardOutput.asText.get().trim()
+
+    val describe = git("describe", "--tags", "--abbrev=10", "--long", "--dirty", "--always")
+    if (describe.isEmpty()) return "0.0.1-SNAPSHOT"
+    val dirty = describe.endsWith("-dirty")
+    val parts = Regex("""^(.*)-(\d+)-g([0-9a-f]+)$""").find(describe.removeSuffix("-dirty"))
+    val (tag, distance, hash) = parts?.destructured?.let { (t, d, h) -> Triple(t, d, h) } ?: Triple("", "0", describe.removeSuffix("-dirty"))
+    val numbers = Regex("""^0*(\d+)(?:\.0*(\d+))?(?:\.0*(\d+))?""").find(tag)?.groupValues
+    val major = numbers?.get(1)?.ifEmpty { null } ?: "0"
+    val minor = numbers?.get(2)?.ifEmpty { null } ?: "0"
+    val patch = numbers?.get(3)?.takeIf { it.isNotEmpty() && it != "0" }?.let { it + distance } ?: distance
+    val branch = git("symbolic-ref", "--short", "-q", "HEAD")
+    val branchInfo = branch.takeUnless { it.isEmpty() || it == "main" || it == "master" }
+        ?.split("/")?.joinToString(".") { it.split("-").take(2).joinToString("-").replace(Regex("[^a-zA-Z0-9-]"), "") }
+        ?.let { "$it." } ?: ""
+    return "$major.$minor.$patch-${branchInfo}g$hash" + if (dirty) "-dirty" else ""
+}
+
 group = "org.taktik.couchdb"
-version = gitVersion ?: "0.0.1-SNAPSHOT"
+version = providers.gradleProperty("gitVersion").orNull ?: computeGitVersion()
+
+tasks.register("printGitVersion") {
+    val v = version.toString()
+    doLast { println(v) }
+}
+
+tasks.jar {
+    manifest { attributes("Implementation-Version" to project.version) }
+}
 
 java {
     sourceCompatibility = JavaVersion.VERSION_21
     targetCompatibility = JavaVersion.VERSION_21
+    withSourcesJar()
 }
 
 kotlin {
@@ -80,7 +110,8 @@ tasks.withType<Test> {
 repositories {
     mavenLocal()
     mavenCentral()
-    maven { url = uri("https://maven.taktik.be/content/groups/public") }
+    maven { url = uri("https://europe-west1-maven.pkg.dev/taktik-icure/maven-icure") }
+    maven { url = uri("https://europe-west1-maven.pkg.dev/taktik-icure/maven-icure-public") }
 }
 
 dependencies {
@@ -113,4 +144,31 @@ dependencies {
     testImplementation(group = "io.projectreactor", name = "reactor-tools", version = reactorVersion)
     testImplementation(group = "org.junit.jupiter", name = "junit-jupiter", version = "5.8.0")
     testImplementation(group = "org.junit.platform", name = "junit-platform-launcher", version = "1.8.0")
+}
+
+publishing {
+    publications {
+        create<MavenPublication>("maven") {
+            from(components["java"])
+        }
+    }
+    repositories {
+        // iCure's public Maven repository in Google Artifact Registry, next to async-jackson-http-client.
+        maven {
+            name = "ArtifactRegistry"
+            url = uri(
+                providers.gradleProperty("garMavenRepository").orNull
+                    ?: "https://europe-west1-maven.pkg.dev/taktik-icure/maven-icure-public"
+            )
+            // Artifact Registry's password authentication: a service-account key, base64-encoded.
+            // The publish workflow derives it from the GCP_SA_KEY secret.
+            credentials {
+                username = "_json_key_base64"
+                password = providers.environmentVariable("GAR_SA_KEY_BASE64").orNull
+            }
+            authentication {
+                create<BasicAuthentication>("basic")
+            }
+        }
+    }
 }
