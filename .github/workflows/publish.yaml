@@ -1,7 +1,8 @@
 name: Publish
 
-# Every push on main publishes a new version, computed in build.gradle.kts from the last tag and the distance to it
-# (e.g. tag 1.2 + 7 commits -> 1.2.7-g<hash>).
+# Every push on main publishes a new version and records it as a GitHub release.
+# The version is computed here from the last `X.Y` tag and the number of commits since it
+# (e.g. tag 1.2 + 7 commits -> 1.2.7-g<hash>), then passed to Gradle with -PgitVersion.
 on:
   push:
     branches:
@@ -15,13 +16,28 @@ jobs:
   publish:
     runs-on: ubuntu-latest
     permissions:
-      contents: read
+      # Needed to create the release and its tag.
+      contents: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
-          # git-version needs the full history and the tags to compute the version.
+          # The full history and the tags are needed to compute the version.
           fetch-depth: 0
+
+      - name: Compute version
+        id: version
+        run: |
+          # Only `X.Y` base tags count: the `X.Y.Z-g<hash>` release tags created below are excluded,
+          # so they do not reset the patch number.
+          DESCRIBE="$(git describe --tags --long --abbrev=10 --match '[0-9]*.[0-9]*' --exclude '*.*.*' 2>/dev/null || true)"
+          if [[ "$DESCRIBE" =~ ^([0-9]+)\.([0-9]+)-([0-9]+)-g([0-9a-f]+)$ ]]; then
+            VERSION="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.${BASH_REMATCH[3]}-g${BASH_REMATCH[4]}"
+          else
+            VERSION="0.0.$(git rev-list --count HEAD)-g$(git rev-parse --short=10 HEAD)"
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Publishing krouch $VERSION" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Set up JDK 21
         uses: actions/setup-java@v6
@@ -32,15 +48,23 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Compute version
-        run: echo "Publishing krouch $(./gradlew printGitVersion -q --no-daemon)" >> "$GITHUB_STEP_SUMMARY"
-
       # Tests need a CouchDB container; they are skipped here, as the former Cloud Build did (-xtest).
       - name: Publish to Artifact Registry
         env:
           GCP_SA_KEY: ${{ secrets.GCP_SA_KEY }}
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
           GAR_SA_KEY_BASE64="$(printf '%s' "$GCP_SA_KEY" | base64 | tr -d '\n')"
           echo "::add-mask::$GAR_SA_KEY_BASE64"
           export GAR_SA_KEY_BASE64
-          ./gradlew publishAllPublicationsToArtifactRegistryRepository -x test --no-daemon
+          ./gradlew publishAllPublicationsToArtifactRegistryRepository -x test --no-daemon -PgitVersion="$VERSION"
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          gh release create "$VERSION" \
+            --target "$GITHUB_SHA" \
+            --title "$VERSION" \
+            --generate-notes

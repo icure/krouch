@@ -41,40 +41,9 @@ licenseReport {
     renderers = arrayOf<ReportRenderer>(CsvReportRenderer())
 }
 
-/**
- * Version computed from git: last tag `X.Y` + number of commits since it as patch, then the commit hash,
- * e.g. tag 1.2 + 7 commits -> `1.2.7-g0123456789`. Off main, the branch name is added (`1.2.7-feature.foo.g0123456789`),
- * and `-dirty` marks uncommitted changes. `-PgitVersion=...` overrides it.
- */
-fun computeGitVersion(): String {
-    fun git(vararg args: String) = providers.exec {
-        commandLine("git", *args)
-        isIgnoreExitValue = true
-    }.standardOutput.asText.get().trim()
-
-    val describe = git("describe", "--tags", "--abbrev=10", "--long", "--dirty", "--always")
-    if (describe.isEmpty()) return "0.0.1-SNAPSHOT"
-    val dirty = describe.endsWith("-dirty")
-    val parts = Regex("""^(.*)-(\d+)-g([0-9a-f]+)$""").find(describe.removeSuffix("-dirty"))
-    val (tag, distance, hash) = parts?.destructured?.let { (t, d, h) -> Triple(t, d, h) } ?: Triple("", "0", describe.removeSuffix("-dirty"))
-    val numbers = Regex("""^0*(\d+)(?:\.0*(\d+))?(?:\.0*(\d+))?""").find(tag)?.groupValues
-    val major = numbers?.get(1)?.ifEmpty { null } ?: "0"
-    val minor = numbers?.get(2)?.ifEmpty { null } ?: "0"
-    val patch = numbers?.get(3)?.takeIf { it.isNotEmpty() && it != "0" }?.let { it + distance } ?: distance
-    val branch = git("symbolic-ref", "--short", "-q", "HEAD")
-    val branchInfo = branch.takeUnless { it.isEmpty() || it == "main" || it == "master" }
-        ?.split("/")?.joinToString(".") { it.split("-").take(2).joinToString("-").replace(Regex("[^a-zA-Z0-9-]"), "") }
-        ?.let { "$it." } ?: ""
-    return "$major.$minor.$patch-${branchInfo}g$hash" + if (dirty) "-dirty" else ""
-}
-
 group = "org.taktik.couchdb"
-version = providers.gradleProperty("gitVersion").orNull ?: computeGitVersion()
-
-tasks.register("printGitVersion") {
-    val v = version.toString()
-    doLast { println(v) }
-}
+// The version is computed by the Publish GitHub workflow and passed with -PgitVersion=...
+version = providers.gradleProperty("gitVersion").orNull ?: "0.0.1-SNAPSHOT"
 
 tasks.jar {
     manifest { attributes("Implementation-Version" to project.version) }
